@@ -54,6 +54,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         window?.isMovableByWindowBackground = movable
     }
 
+    /// 双击界面框 / 菜单 / ⌃⌘F：一键进入或退出全屏。
+    func toggleFullScreen() {
+        guard let window else { return }
+        if !window.styleMask.contains(.fullScreen) {
+            window.collectionBehavior.insert(.fullScreenPrimary)
+        }
+        window.toggleFullScreen(nil)
+    }
+
+    @objc private func toggleFullScreenAction(_ sender: Any?) {
+        toggleFullScreen()
+    }
+
     @objc func openDocument(_ sender: Any?) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -91,12 +104,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
     }
 
     private func makeWindow() {
-        let window = NSWindow(
+        let window = MMPWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.title = "MMP"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -259,6 +273,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         viewMenu.addItem(NSMenuItem(title: "放大", action: #selector(zoomIn(_:)), keyEquivalent: ""))
         viewMenu.addItem(NSMenuItem(title: "缩小", action: #selector(zoomOut(_:)), keyEquivalent: ""))
         viewMenu.addItem(NSMenuItem(title: "重置缩放", action: #selector(resetZoom(_:)), keyEquivalent: ""))
+        viewMenu.addItem(.separator())
+        let fullScreenItem = NSMenuItem(
+            title: "切换全屏",
+            action: #selector(toggleFullScreenAction(_:)),
+            keyEquivalent: "f"
+        )
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        fullScreenItem.target = self
+        viewMenu.addItem(fullScreenItem)
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
@@ -296,6 +319,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
     @objc private func selectWheelZoom(_ sender: Any?) { model.navigationMode = .wheelZoom }
 
     @objc private func selectWheelNavigate(_ sender: Any?) { model.navigationMode = .wheelNavigate }
+}
+
+// MARK: - 窗口：标题栏区域双击 → 全屏
+// 隐藏标题栏（fullSizeContentView）后，系统默认把标题栏双击当作「缩放」；
+// 这里在最顶部 26pt 的标题栏带内统一改为切换全屏（避开左上角红黄绿按钮，
+// 也不覆盖下方从 26pt 处开始的窗口控件）。
+// 其余区域的双击由 SwiftUI 的 TapGesture 处理。
+
+private final class MMPWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, event.clickCount == 2,
+           !styleMask.contains(.fullScreen) {
+            let loc = event.locationInWindow
+            if loc.y >= frame.height - 26, loc.x > 80 {
+                AppDelegate.shared?.toggleFullScreen()
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
 }
 
 // MARK: - NSMenuDelegate（设置菜单的单选勾选）

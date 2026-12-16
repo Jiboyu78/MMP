@@ -11,24 +11,26 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                Color(white: 0.07).ignoresSafeArea()
-
-                imageLayer
-                    .overlay(alignment: .top) { topChrome }
-                    .overlay(alignment: .bottom) { bottomChrome }
-                    .overlay(alignment: .leading) { navButton(.backward) }
-                    .overlay(alignment: .trailing) { navButton(.forward) }
-                    .overlay(alignment: .bottomTrailing) { minimap(viewSize: geo.size) }
-            }
-            .onAppear { model.updateViewport(size: geo.size) }
-            .onChange(of: geo.size) { size in
-                model.updateViewport(size: size)
-            }
+            // 不用 ZStack：ZStack 会按「最大子视图」协商尺寸，放大后的超大图片
+            // 会把界面控件挤走/压扁。GeometryReader 的各子视图独立布局于左上角，
+            // 互不影响尺寸——图片溢出绘制（保留 1.5 已验证的渲染路径），
+            // 界面层用固定窗口尺寸自行落位，控件恒贴窗口边缘。
+            Color(white: 0.07)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { toggleFullScreen() }
+                .onAppear { model.updateViewport(size: geo.size) }
+                .onChange(of: geo.size) { size in
+                    model.updateViewport(size: size)
+                }
+            imageLayer
+            chromeLayer(viewSize: geo.size)
+                .frame(width: geo.size.width, height: geo.size.height)
         }
-        .onChange(of: model.isZoomed) { zoomed in
-            // 放大后让拖拽用于平移图片，而不是移动窗口
-            AppDelegate.shared?.setBackgroundMovable(!zoomed)
+        .ignoresSafeArea()
+        .onChange(of: model.canPan) { pannable in
+            // 有可平移内容时让拖拽用于平移图片，而不是移动窗口
+            AppDelegate.shared?.setBackgroundMovable(!pannable)
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             handleDrop(providers)
@@ -41,6 +43,8 @@ struct ContentView: View {
 
     // MARK: - Layers
 
+    /// 图片层：沿用 1.5 的渲染方式（frame 按 zoom 撑大 + 溢出绘制），不做任何
+    /// 固定尺寸/clipped 约束——实测那些约束会触发 SwiftUI 离屏光栅化使大图空白。
     @ViewBuilder
     private var imageLayer: some View {
         if let image = model.nsImage {
@@ -53,6 +57,9 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(panGesture)
+                .simultaneousGesture(
+                    TapGesture(count: 2).onEnded { toggleFullScreen() }
+                )
                 .transition(.opacity)
         } else if model.isLoading {
             ProgressView()
@@ -73,6 +80,22 @@ struct ContentView: View {
         }
     }
 
+    /// 界面控件层：固定为窗口尺寸，内部按边缘对齐；不随图片缩放/平移移动。
+    private func chromeLayer(viewSize: CGSize) -> some View {
+        ZStack {
+            topChrome
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            bottomChrome
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            navButton(.backward)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            navButton(.forward)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            minimap(viewSize: viewSize)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+    }
+
     /// 拖拽平移：把 DragGesture 的累计位移换算成增量交给 model。
     private var panGesture: some Gesture {
         DragGesture(minimumDistance: 1)
@@ -89,30 +112,47 @@ struct ContentView: View {
             }
     }
 
-    /// 右下角缩略图：放大时显示，白色方框标出当前可视区域在原图中的位置。
+    /// 右下角鸟瞰图：图片超出窗口时显示，白框标出当前可视区域；
+    /// 点击或拖动鸟瞰图可直接把视口跳到对应位置。
     @ViewBuilder
     private func minimap(viewSize: CGSize) -> some View {
-        if model.isZoomed, let image = model.nsImage, model.fittedSize.width > 0 {
+        if model.canPan, let image = model.minimapImage ?? model.nsImage, model.fittedSize.width > 0 {
             let displayedW = model.fittedSize.width * model.zoomScale
             let displayedH = model.fittedSize.height * model.zoomScale
-            let fracW = min(1, viewSize.width / displayedW)
-            let fracH = min(1, viewSize.height / displayedH)
+            let fracW = min(1, max(viewSize.width / displayedW, 0.0001))
+            let fracH = min(1, max(viewSize.height / displayedH, 0.0001))
             let centerX = 0.5 - model.panOffset.width / displayedW
             let centerY = 0.5 - model.panOffset.height / displayedH
             let rectX = min(max(centerX - fracW / 2, 0), 1 - fracW)
             let rectY = min(max(centerY - fracH / 2, 0), 1 - fracH)
-            let mapW: CGFloat = 150
-            let mapH = mapW * (image.size.height / max(image.size.width, 1))
+
+            // 按图片宽高比缩放，并同时限制宽和高（长图不再溢出窗口）
+            let maxW: CGFloat = 150
+            let maxH: CGFloat = 118
+            let imgW = max(image.size.width, 1)
+            let imgH = max(image.size.height, 1)
+            let scale = min(maxW / imgW, maxH / imgH)
+            let mapW = max(imgW * scale, 1)
+            let mapH = max(imgH * scale, 1)
+
+            // 视口框至少 8pt 便于看清；放大后贴近边缘时修正偏移量
+            let rawBoxW = fracW * mapW
+            let rawBoxH = fracH * mapH
+            let boxW = min(mapW, max(rawBoxW, 8))
+            let boxH = min(mapH, max(rawBoxH, 8))
+            let boxX = min(max(rectX * mapW - (boxW - rawBoxW) / 2, 0), mapW - boxW)
+            let boxY = min(max(rectY * mapH - (boxH - rawBoxH) / 2, 0), mapH - boxH)
 
             ZStack(alignment: .topLeading) {
                 Image(nsImage: image)
                     .resizable()
+                    .interpolation(.medium)
                     .frame(width: mapW, height: mapH)
                 Rectangle()
                     .fill(.white.opacity(0.15))
                     .overlay { Rectangle().strokeBorder(.white.opacity(0.9), lineWidth: 1) }
-                    .frame(width: max(fracW * mapW, 8), height: max(fracH * mapH, 8))
-                    .offset(x: rectX * mapW, y: rectY * mapH)
+                    .frame(width: boxW, height: boxH)
+                    .offset(x: boxX, y: boxY)
             }
             .frame(width: mapW, height: mapH)
             .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -121,11 +161,24 @@ struct ContentView: View {
                     .strokeBorder(.white.opacity(0.25), lineWidth: 0.5)
             }
             .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let fx = min(max(value.location.x / mapW, 0), 1)
+                        let fy = min(max(value.location.y / mapH, 0), 1)
+                        model.setViewCenter(normalized: CGPoint(x: fx, y: fy))
+                    }
+            )
             .padding(.trailing, 14)
             .padding(.bottom, 64)   // 避开底部控制条
             .transition(.opacity)
-            .animation(.easeOut(duration: 0.15), value: model.isZoomed)
+            .animation(.easeOut(duration: 0.15), value: model.canPan)
         }
+    }
+
+    private func toggleFullScreen() {
+        AppDelegate.shared?.toggleFullScreen()
     }
 
     private var emptyState: some View {
@@ -140,6 +193,8 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { toggleFullScreen() }
     }
 
     private var topChrome: some View {
@@ -171,6 +226,8 @@ struct ContentView: View {
         .padding(.top, 26)
         .padding(.horizontal, 14)
         .opacity(model.isEmpty ? 0 : 1)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { toggleFullScreen() }
     }
 
     private var settingsPopover: some View {
@@ -240,6 +297,8 @@ struct ContentView: View {
             Spacer(minLength: 0)
         }
         .padding(.bottom, 16)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { toggleFullScreen() }
     }
 
     private var pillDivider: some View {

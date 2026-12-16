@@ -18,21 +18,47 @@ enum ImageLoading {
         let decodedPixelSize: CGSize?
         /// All frames when the file is an animated GIF (nil otherwise).
         let gifFrames: [GIFFrame]?
+        /// Small downsampled preview (max 320 px) used by the minimap, so the
+        /// minimap never has to redraw the full-resolution bitmap while panning.
+        let thumbnail: NSImage?
         let errorText: String?
+    }
+
+    /// Builds a small preview from an already decoded bitmap (GPU friendly).
+    static func makeThumbnail(from cgImage: CGImage, maxPixel: CGFloat = 320) -> NSImage? {
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        guard w > 0, h > 0 else { return nil }
+        let scale = min(1, maxPixel / max(w, h))
+        let tw = max(Int((w * scale).rounded()), 1)
+        let th = max(Int((h * scale).rounded()), 1)
+        guard let ctx = CGContext(
+            data: nil,
+            width: tw,
+            height: th,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        guard let thumb = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: thumb, size: NSSize(width: tw, height: th))
     }
 
     static func load(url: URL, maxPixelSize: Int) -> Result {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             // ImageIO 完全不认的文件（如 SVG）：退回 AppKit 渲染
             return loadViaAppKit(url: url, maxPixelSize: maxPixelSize)
-                ?? Result(nsImage: nil, pixelSize: nil, decodedPixelSize: nil, gifFrames: nil,
+                ?? Result(nsImage: nil, pixelSize: nil, decodedPixelSize: nil, gifFrames: nil, thumbnail: nil,
                           errorText: "无法读取该文件，可能不是支持的图片格式")
         }
         let count = CGImageSourceGetCount(source)
         guard count > 0 else {
             // ImageIO 认得类型但没有可解码的帧（矢量格式常见）：同样退回 AppKit
             return loadViaAppKit(url: url, maxPixelSize: maxPixelSize)
-                ?? Result(nsImage: nil, pixelSize: nil, decodedPixelSize: nil, gifFrames: nil,
+                ?? Result(nsImage: nil, pixelSize: nil, decodedPixelSize: nil, gifFrames: nil, thumbnail: nil,
                           errorText: "文件中没有可显示的图片")
         }
 
@@ -56,7 +82,7 @@ enum ImageLoading {
         ]
 
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return Result(nsImage: nil, pixelSize: nil, decodedPixelSize: nil, gifFrames: nil, errorText: "图片解码失败")
+            return Result(nsImage: nil, pixelSize: nil, decodedPixelSize: nil, gifFrames: nil, thumbnail: nil, errorText: "图片解码失败")
         }
 
         let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -65,6 +91,7 @@ enum ImageLoading {
             pixelSize: pixelSize,
             decodedPixelSize: CGSize(width: cgImage.width, height: cgImage.height),
             gifFrames: nil,
+            thumbnail: makeThumbnail(from: cgImage),
             errorText: nil
         )
     }
@@ -110,6 +137,7 @@ enum ImageLoading {
             pixelSize: intrinsic,
             decodedPixelSize: CGSize(width: cgImage.width, height: cgImage.height),
             gifFrames: nil,
+            thumbnail: makeThumbnail(from: cgImage),
             errorText: nil
         )
     }
@@ -126,9 +154,11 @@ enum ImageLoading {
         var frames: [GIFFrame] = []
         frames.reserveCapacity(frameCount)
         var decodedSize: CGSize?
+        var firstCGImage: CGImage?
 
         for i in 0..<frameCount {
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, i, options as CFDictionary) else { continue }
+            if firstCGImage == nil { firstCGImage = cgImage }
             if decodedSize == nil {
                 decodedSize = CGSize(width: cgImage.width, height: cgImage.height)
             }
@@ -146,13 +176,14 @@ enum ImageLoading {
         }
 
         guard let first = frames.first, let decodedSize else {
-            return Result(nsImage: nil, pixelSize: pixelSize, decodedPixelSize: nil, gifFrames: nil, errorText: "GIF 解码失败")
+            return Result(nsImage: nil, pixelSize: pixelSize, decodedPixelSize: nil, gifFrames: nil, thumbnail: nil, errorText: "GIF 解码失败")
         }
         return Result(
             nsImage: first.image,
             pixelSize: pixelSize,
             decodedPixelSize: decodedSize,
             gifFrames: frames.count > 1 ? frames : nil,
+            thumbnail: firstCGImage.flatMap { makeThumbnail(from: $0) },
             errorText: nil
         )
     }
@@ -192,11 +223,31 @@ enum DefaultAppSetter {
         "public.tiff",
         "public.heic",
         "public.heif",
+        "public.heics",
+        "public.avif",
+        "public.avci",
         "com.compuserve.gif",
         "com.microsoft.bmp",
+        "com.microsoft.ico",
+        "com.microsoft.cur",
+        "com.microsoft.dds",
         "org.webmproject.webp",
         "public.webp",
         "public.svg-image",
+        "public.jpeg-2000",
+        "public.jpeg-xl",
+        "public.mpo-image",
+        "public.pbm",
+        "com.apple.icns",
+        "com.apple.pict",
+        "com.truevision.tga-image",
+        "com.sgi.sgi-image",
+        "com.ilm.openexr-image",
+        "public.radiance",
+        "org.khronos.ktx",
+        "org.khronos.ktx2",
+        "org.khronos.astc",
+        "public.pvr",
         "public.camera-raw-image",
         "com.adobe.raw-image"
     ]

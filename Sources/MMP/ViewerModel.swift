@@ -32,6 +32,8 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     // MARK: - Published state
 
     @Published private(set) var nsImage: NSImage?
+    /// 鸟瞰图专用的低清缩略图，避免平移时反复绘制全分辨率位图。
+    @Published private(set) var minimapImage: NSImage?
     @Published private(set) var files: [URL] = []
     @Published private(set) var index: Int = -1
     @Published private(set) var pixelSize: CGSize?
@@ -58,6 +60,7 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     private var pixelBudget: CGFloat = 1600
     private var loadGeneration = 0
     private var viewportSize: CGSize = CGSize(width: 1120, height: 780)
+    private var minimapURL: URL?
     private var gifFrames: [ImageLoading.GIFFrame] = []
     private var gifTask: Task<Void, Never>?
     private var hiResTask: Task<Void, Never>?
@@ -96,6 +99,15 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     var isEmpty: Bool { files.isEmpty }
 
     var isZoomed: Bool { abs(zoomScale - 1) > 0.001 }
+
+    /// 图片当前是否有超出窗口的部分可平移（只有这时才需要鸟瞰图、才禁用窗口拖动）。
+    var canPan: Bool {
+        guard nsImage != nil else { return false }
+        let fitted = fittedSize
+        let displayedW = fitted.width * zoomScale
+        let displayedH = fitted.height * zoomScale
+        return displayedW > viewportSize.width + 0.5 || displayedH > viewportSize.height + 0.5
+    }
 
     var zoomPercentText: String { "\(Int((zoomScale * 100).rounded()))%" }
 
@@ -177,6 +189,21 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         zoomScale = 1
         panOffset = .zero
         scheduleHiResReload()
+    }
+
+    /// 把视口中心移到图片的归一化坐标 (0...1, 0...1)，供鸟瞰图点击/拖拽定位。
+    func setViewCenter(normalized point: CGPoint) {
+        let fitted = fittedSize
+        guard fitted.width > 0, fitted.height > 0 else { return }
+        let displayedW = fitted.width * zoomScale
+        let displayedH = fitted.height * zoomScale
+        let x = min(max(point.x, 0), 1)
+        let y = min(max(point.y, 0), 1)
+        panOffset = CGSize(
+            width: (0.5 - x) * displayedW,
+            height: (0.5 - y) * displayedH
+        )
+        clampPan()
     }
 
     /// Pans by a delta in view coordinates (y down).
@@ -302,11 +329,15 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         zoomScale = 1
         panOffset = .zero
         pixelBudget = baseBudget
+        minimapURL = nil
+        minimapImage = nil
     }
 
     private func reload() {
         guard let url = currentURL else {
             nsImage = nil
+            minimapImage = nil
+            minimapURL = nil
             pixelSize = nil
             isLoading = false
             errorText = nil
@@ -331,6 +362,10 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         guard loadGeneration == generation else { return }
         stopGIF()
         nsImage = result.nsImage
+        if minimapURL != currentURL {
+            minimapURL = currentURL
+            minimapImage = result.thumbnail
+        }
         pixelSize = result.pixelSize
         errorText = result.errorText
         isLoading = false
