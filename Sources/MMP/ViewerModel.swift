@@ -61,6 +61,12 @@ enum CopyContentMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 顶部轻提示（复制标题 / 复制选中文字）。
+struct ToastMessage: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let text: String
+}
+
 /// Holds all viewer state. Everything is main-actor isolated.
 @MainActor
 final class ViewerModel: ObservableObject, @unchecked Sendable {
@@ -85,6 +91,14 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var gifFrameIndex = 0
     @Published private(set) var gifPlaying = false
 
+    // 本地 OCR（当前图片的文本层与选区）
+    @Published private(set) var ocrState: OCRState = .idle
+    @Published private(set) var ocrLines: [OCRLine] = []
+    @Published private(set) var ocrSelection: OCRSelection?
+
+    // 顶部轻提示
+    @Published private(set) var toast: ToastMessage?
+
     // Settings
     @Published var navigationMode: NavigationMode {
         didSet { UserDefaults.standard.set(navigationMode.rawValue, forKey: Self.navigationModeKey) }
@@ -104,6 +118,9 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     private var gifFrames: [ImageLoading.AnimatedFrame] = []
     private var gifTask: Task<Void, Never>?
     private var hiResTask: Task<Void, Never>?
+    private var ocrGeneration = 0
+    private var ocrAutoTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
 
     static let minZoom: CGFloat = 0.2
     static let maxZoom: CGFloat = 20
@@ -140,6 +157,19 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     var hasImage: Bool { nsImage != nil }
 
     var isEmpty: Bool { files.isEmpty }
+
+    var hasOCRText: Bool { !ocrLines.isEmpty }
+
+    var hasOCRSelection: Bool {
+        guard let selection = ocrSelection else { return false }
+        return !selection.isEmpty
+    }
+
+    var selectedOCRText: String? {
+        guard let selection = ocrSelection, !selection.isEmpty else { return nil }
+        let text = OCRTextGeometry.selectionText(selection, lines: ocrLines)
+        return text.isEmpty ? nil : text
+    }
 
     var isZoomed: Bool { abs(zoomScale - 1) > 0.001 }
 
@@ -217,21 +247,236 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         return (text, copyContentMode)
     }
 
+    // MARK: - Local OCR
+
+    /// 按需触发当前图片的本地文字识别（悬停、停顿或拖选时调用）。
+    func ensureOCR() {
+        guard nsImage != nil, let url = currentURL else { return }
+        guard ocrState != .recognizing, ocrState != .ready else { return }
+
+        ocrAutoTask?.cancel()
+        ocrAutoTask = nil
+
+        if let cached = OCRService.shared.cachedResult(for: url) {
+            ocrLines = cached.lines
+            ocrSelection = nil
+            ocrState = .ready
+            return
+        }
+
+        guard let cgImage = currentCGImage() else {
+            ocrState = .failed
+            return
+        }
+
+        ocrLines = []
+        ocrSelection = nil
+        ocrState = .recognizing
+
+        let generation = ocrGeneration
+        OCRService.shared.recognize(url: url, cgImage: cgImage) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.ocrGeneration == generation, self.currentURL == url else { return }
+                switch result {
+                case .success(let ocr):
+                    self.ocrLines = ocr.lines
+                    self.ocrSelection = nil
+                    self.ocrState = .ready
+                case .failure(let failure):
+                    self.ocrState = failure == .cancelled ? .idle : .failed
+                }
+            }
+        }
+    }
+
+    private func currentCGImage() -> CGImage? {
+        guard let image = nsImage else { return nil }
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    private func scheduleAutoOCRIfNeeded() {
+        guard ocrState == .idle, nsImage != nil, currentURL != nil, ocrAutoTask == nil else { return }
+        ocrAutoTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.ocrAutoTask = nil
+            guard self.ocrState == .idle, self.nsImage != nil else { return }
+            self.ensureOCR()
+        }
+    }
+
+    private func resetOCR() {
+        ocrGeneration &+= 1
+        OCRService.shared.cancel()
+        ocrAutoTask?.cancel()
+        ocrAutoTask = nil
+        ocrState = .idle
+        ocrLines = []
+        ocrSelection = nil
+    }
+
+    /// 命中检测：点是否落在某一行文本（含少量容差）内。
+    func ocrTextHit(atNormalized point: CGPoint) -> Bool {
+        OCRTextGeometry.lineIndex(containing: point, lines: ocrLines,
+                                  padding: CGPoint(x: 0.002, y: 0.003)) != nil
+    }
+
+    /// 拖选：anchor / focus 都是图片归一化坐标（左上角原点）。
+    func setOCRSelectionDrag(anchor: CGPoint, focus: CGPoint) {
+        guard !ocrLines.isEmpty else {
+            if ocrSelection != nil { ocrSelection = nil }
+            return
+        }
+        guard let start = OCRTextGeometry.nearestPosition(to: anchor, lines: ocrLines),
+              let end = OCRTextGeometry.nearestPosition(to: focus, lines: ocrLines) else {
+            if ocrSelection != nil { ocrSelection = nil }
+            return
+        }
+        let selection = OCRTextGeometry.selection(anchor: start, focus: end)
+        if selection.isEmpty {
+            if ocrSelection != nil { ocrSelection = nil }
+        } else if selection != ocrSelection {
+            ocrSelection = selection
+        }
+    }
+
+    /// 双击选词。
+    func selectOCRWord(atNormalized point: CGPoint) {
+        guard let position = OCRTextGeometry.nearestPosition(to: point, lines: ocrLines),
+              ocrLines.indices.contains(position.line),
+              let range = OCRTextGeometry.wordRange(in: ocrLines[position.line], atChar: position.char) else {
+            clearOCRSelection()
+            return
+        }
+        let selection = OCRSelection(startLine: position.line, startChar: range.lowerBound,
+                                     endLine: position.line, endChar: range.upperBound)
+        ocrSelection = selection.isEmpty ? nil : selection
+    }
+
+    func clearOCRSelection() {
+        if ocrSelection != nil { ocrSelection = nil }
+    }
+
+    /// 复制当前选中的文字；没有选区时返回 nil。
+    @discardableResult
+    func copySelectedOCRText() -> String? {
+        guard let text = selectedOCRText, !text.isEmpty else { return nil }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+
+        let singleLine = text.replacingOccurrences(of: "\n", with: " ")
+        let preview = singleLine.count > 80 ? String(singleLine.prefix(80)) + "…" : singleLine
+        showToast("已复制选中文字：\(preview)")
+        return text
+    }
+
+    /// 图片在视图中的实际基准原点（不含平移）。
+    /// SwiftUI 的 `frame(maxWidth: .infinity)` 在子视图小于提案时居中，
+    /// 大于提案时外层 frame 被撑大、由 GeometryReader 按左上角摆放，
+    /// 因此超出视口的维度原点为 0，未超出的维度才居中。
+    private func imageBaseOrigin(in viewSize: CGSize) -> CGPoint {
+        let fitted = fittedSize
+        let width = fitted.width * zoomScale
+        let height = fitted.height * zoomScale
+        return CGPoint(
+            x: width <= viewSize.width ? (viewSize.width - width) / 2 : 0,
+            y: height <= viewSize.height ? (viewSize.height - height) / 2 : 0
+        )
+    }
+
+    /// 当前图片坐标系：归一化 -> 视图坐标。
+    func imageDisplayRect(in viewSize: CGSize) -> CGRect {
+        let fitted = fittedSize
+        let width = fitted.width * zoomScale
+        let height = fitted.height * zoomScale
+        guard width > 0, height > 0, viewSize.width > 0, viewSize.height > 0 else { return .zero }
+        let base = imageBaseOrigin(in: viewSize)
+        return CGRect(
+            x: base.x + panOffset.width,
+            y: base.y + panOffset.height,
+            width: width,
+            height: height
+        )
+    }
+
+    func imageRect(forNormalizedRect rect: CGRect, in viewSize: CGSize) -> CGRect {
+        let base = imageDisplayRect(in: viewSize)
+        guard base.width > 0, base.height > 0 else { return .zero }
+        return CGRect(
+            x: base.minX + rect.minX * base.width,
+            y: base.minY + rect.minY * base.height,
+            width: rect.width * base.width,
+            height: rect.height * base.height
+        )
+    }
+
+    /// 视图坐标 -> 图片归一化坐标；requireInside 为 true 时超出图片（留 2% 容差）返回 nil。
+    func normalizedPoint(forViewPoint point: CGPoint, in viewSize: CGSize, requireInside: Bool) -> CGPoint? {
+        let rect = imageDisplayRect(in: viewSize)
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let nx = (point.x - rect.minX) / rect.width
+        let ny = (point.y - rect.minY) / rect.height
+        if requireInside {
+            let margin: CGFloat = 0.02
+            guard nx >= -margin, nx <= 1 + margin, ny >= -margin, ny <= 1 + margin else { return nil }
+        }
+        return CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
+    }
+
+    /// 当前选区在高亮 / 复制按钮定位时使用的视图坐标矩形（每行一个）。
+    func ocrSelectionViewRects(in viewSize: CGSize) -> [CGRect] {
+        guard let selection = ocrSelection, !selection.isEmpty else { return [] }
+        return OCRTextGeometry.selectionRects(selection, lines: ocrLines).map {
+            imageRect(forNormalizedRect: $0, in: viewSize)
+        }
+    }
+
+    // MARK: - Toast
+
+    func showToast(_ text: String) {
+        toast = ToastMessage(text: text)
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+
     // MARK: - Zoom & pan
 
-    /// Sets the zoom scale, optionally keeping the image point under `point` fixed.
+    /// Sets the zoom scale, keeping the image point under `point` fixed.
     /// `point` is in view coordinates: origin at the view center, y-axis pointing down.
+    /// Passing nil keeps the view center fixed.
     func setZoom(_ scale: CGFloat, around point: CGPoint? = nil) {
         let clamped = min(max(scale, Self.minZoom), Self.maxZoom)
         guard abs(clamped - zoomScale) > 0.0001 else { return }
-        if let point {
-            let k = clamped / zoomScale
-            panOffset = CGSize(
-                width: point.x - (point.x - panOffset.width) * k,
-                height: point.y - (point.y - panOffset.height) * k
-            )
+
+        let view = viewportSize
+        let oldRect = imageDisplayRect(in: view)
+        let anchor = point ?? .zero
+        let cursor = CGPoint(x: view.width / 2 + anchor.x, y: view.height / 2 + anchor.y)
+        var normalized: CGPoint?
+        if oldRect.width > 0, oldRect.height > 0 {
+            normalized = CGPoint(x: (cursor.x - oldRect.minX) / oldRect.width,
+                                 y: (cursor.y - oldRect.minY) / oldRect.height)
         }
+
         zoomScale = clamped
+
+        if let normalized {
+            let fitted = fittedSize
+            let newW = fitted.width * clamped
+            let newH = fitted.height * clamped
+            if newW > 0, newH > 0 {
+                let base = imageBaseOrigin(in: view)
+                panOffset = CGSize(
+                    width: cursor.x - normalized.x * newW - base.x,
+                    height: cursor.y - normalized.y * newH - base.y
+                )
+            }
+        }
         clampPan()
         scheduleHiResReload()
     }
@@ -250,14 +495,15 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     /// 把视口中心移到图片的归一化坐标 (0...1, 0...1)，供鸟瞰图点击/拖拽定位。
     func setViewCenter(normalized point: CGPoint) {
         let fitted = fittedSize
-        guard fitted.width > 0, fitted.height > 0 else { return }
+        guard fitted.width > 0, fitted.height > 0, viewportSize.width > 0, viewportSize.height > 0 else { return }
         let displayedW = fitted.width * zoomScale
         let displayedH = fitted.height * zoomScale
         let x = min(max(point.x, 0), 1)
         let y = min(max(point.y, 0), 1)
+        let base = imageBaseOrigin(in: viewportSize)
         panOffset = CGSize(
-            width: (0.5 - x) * displayedW,
-            height: (0.5 - y) * displayedH
+            width: viewportSize.width / 2 - x * displayedW - base.x,
+            height: viewportSize.height / 2 - y * displayedH - base.y
         )
         clampPan()
     }
@@ -272,14 +518,12 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     /// Keeps decode resolution roughly in step with the window size (retina aware).
     func updateViewport(size: CGSize) {
         // Keep the same image point centered across window resizes.
-        let oldFitted = fittedSize
-        let oldW = oldFitted.width * zoomScale
-        let oldH = oldFitted.height * zoomScale
+        let oldRect = imageDisplayRect(in: viewportSize)
         var normalizedCenter: CGPoint?
-        if oldW > 0, oldH > 0 {
+        if oldRect.width > 0, oldRect.height > 0 {
             normalizedCenter = CGPoint(
-                x: 0.5 - panOffset.width / oldW,
-                y: 0.5 - panOffset.height / oldH
+                x: (viewportSize.width / 2 - oldRect.minX) / oldRect.width,
+                y: (viewportSize.height / 2 - oldRect.minY) / oldRect.height
             )
         }
         viewportSize = size
@@ -288,9 +532,10 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
             let newW = newFitted.width * zoomScale
             let newH = newFitted.height * zoomScale
             if newW > 0, newH > 0 {
+                let base = imageBaseOrigin(in: size)
                 panOffset = CGSize(
-                    width: (0.5 - center.x) * newW,
-                    height: (0.5 - center.y) * newH
+                    width: size.width / 2 - center.x * newW - base.x,
+                    height: size.height / 2 - center.y * newH - base.y
                 )
             }
         }
@@ -309,10 +554,18 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         }
         let displayedW = fitted.width * zoomScale
         let displayedH = fitted.height * zoomScale
-        let maxX = max(0, (displayedW - viewportSize.width) / 2)
-        let maxY = max(0, (displayedH - viewportSize.height) / 2)
-        panOffset.width = min(max(panOffset.width, -maxX), maxX)
-        panOffset.height = min(max(panOffset.height, -maxY), maxY)
+        // 超出视口的维度：原点可在 [viewport - displayed, 0] 之间移动，
+        // 保证图片边缘最多贴齐窗口边缘，不会拖出空白；未超出的维度保持居中。
+        if displayedW > viewportSize.width + 0.5 {
+            panOffset.width = min(max(panOffset.width, viewportSize.width - displayedW), 0)
+        } else {
+            panOffset.width = 0
+        }
+        if displayedH > viewportSize.height + 0.5 {
+            panOffset.height = min(max(panOffset.height, viewportSize.height - displayedH), 0)
+        } else {
+            panOffset.height = 0
+        }
     }
 
     // MARK: - Animated playback
@@ -414,6 +667,7 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     private func resetViewState() {
         hiResTask?.cancel()
         hiResTask = nil
+        resetOCR()
         stopGIF()
         zoomScale = 1
         panOffset = .zero
@@ -467,6 +721,9 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
             gifFrameIndex = 0
             nsImage = frames[0].image
             startGIFPlayback()
+        }
+        if nsImage != nil {
+            scheduleAutoOCRIfNeeded()
         }
     }
 }

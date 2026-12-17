@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         installKeyMonitor()
         installScrollMonitor()
         installMagnifyMonitor()
+        installMouseMoveMonitor()
         observeTitle()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -128,6 +129,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         window.center()
         window.contentView = NSHostingView(rootView: ContentView().environmentObject(model))
         window.makeKeyAndOrderFront(nil)
+        // 让窗口在鼠标只是移动（未点击）时也收到 mouseMoved，用于实时判断是否悬停在 OCR 文字上。
+        window.acceptsMouseMovedEvents = true
         self.window = window
     }
 
@@ -164,6 +167,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
             case "=", "+":   model.zoomIn(); return true
             case "-":        model.zoomOut(); return true
             case "0":        model.resetZoom(); return true
+            case "c":
+                if model.hasOCRSelection {
+                    model.copySelectedOCRText()
+                    return true
+                }
+                return false
             default:         break
             }
         }
@@ -179,8 +188,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
             guard model.isGIF else { return false }
             model.toggleGIFPlayback()
             return true
-        case 53:                                      // esc：先退出缩放，再退出全屏，再关窗口
-            if model.isZoomed {
+        case 53:                                      // esc：先清选区，再退出缩放、全屏、关窗口
+            if model.hasOCRSelection {
+                model.clearOCRSelection()
+            } else if model.isZoomed {
                 model.resetZoom()
             } else if window?.styleMask.contains(.fullScreen) == true {
                 toggleFullScreen()
@@ -251,6 +262,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         }
     }
 
+    /// 鼠标在窗口内移动时，若 OCR 已就绪且未放大，实时根据指针是否落在文字行上
+    /// 切换「拖背景移动窗口」。避免 SwiftUI 悬停状态在拖选后残留导致窗口拖不动。
+    private func installMouseMoveMonitor() {
+        NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            guard let self, event.window === self.window, let view = self.window?.contentView else { return event }
+            let size = view.bounds.size
+            let point = CGPoint(x: event.locationInWindow.x, y: size.height - event.locationInWindow.y)
+            MainActor.assumeIsolated {
+                self.updateBackgroundMovableForPointer(point, in: size)
+            }
+            return event
+        }
+    }
+
+    private func updateBackgroundMovableForPointer(_ point: CGPoint, in size: CGSize) {
+        guard model.hasImage, model.ocrState == .ready, !model.canPan else { return }
+        let overText: Bool
+        if let normalized = model.normalizedPoint(forViewPoint: point, in: size, requireInside: true) {
+            overText = model.ocrTextHit(atNormalized: normalized)
+        } else {
+            overText = false
+        }
+        window?.isMovableByWindowBackground = !overText
+    }
+
     // MARK: - Menu
 
     private func buildMainMenu() {
@@ -269,6 +305,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "文件")
         fileMenu.addItem(NSMenuItem(title: "打开…", action: #selector(openDocument(_:)), keyEquivalent: "o"))
+        fileMenu.addItem(.separator())
+        let copyOCRItem = NSMenuItem(title: "复制选中文字", action: #selector(copySelectedOCRTextAction(_:)), keyEquivalent: "c")
+        copyOCRItem.target = self
+        fileMenu.addItem(copyOCRItem)
         fileMenu.addItem(.separator())
         fileMenu.addItem(NSMenuItem(title: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
         fileMenuItem.submenu = fileMenu
@@ -355,6 +395,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
     @objc private func selectCopyRelativePath(_ sender: Any?) { model.copyContentMode = .relativePath }
 
     @objc private func selectCopyAbsolutePath(_ sender: Any?) { model.copyContentMode = .absolutePath }
+
+    @objc private func copySelectedOCRTextAction(_ sender: Any?) {
+        model.copySelectedOCRText()
+    }
+}
+
+// MARK: - 菜单项可用性
+
+extension AppDelegate: NSMenuItemValidation {
+    nonisolated func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if MainActor.assumeIsolated({ menuItem.action == #selector(copySelectedOCRTextAction(_:)) }) {
+            return MainActor.assumeIsolated { model.hasOCRSelection }
+        }
+        return true
+    }
 }
 
 // MARK: - 窗口：标题栏区域双击 → 全屏

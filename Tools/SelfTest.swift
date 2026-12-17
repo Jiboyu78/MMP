@@ -75,7 +75,71 @@ enum SelfTest {
             }
         }
 
+        print("\n=== OCR 文本几何 ===")
+        failures += runOCRGeometryTests()
+
         print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    private static func makeLine(id: Int, text: String, rect: CGRect) -> OCRLine {
+        let count = max(text.count, 1)
+        let width = rect.width / CGFloat(count)
+        let rects = (0..<count).map { i in
+            CGRect(x: rect.minX + CGFloat(i) * width, y: rect.minY, width: width, height: rect.height)
+        }
+        return OCRLine(id: id, text: text, rect: rect, charRects: rects)
+    }
+
+    private static func runOCRGeometryTests() -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ name: String, _ detail: String = "") {
+            print("  \(ok ? "✅" : "❌") \(name)\(detail.isEmpty ? "" : " → \(detail)")")
+            if !ok { failures += 1 }
+        }
+
+        let line0 = makeLine(id: 0, text: "Hello world", rect: CGRect(x: 0.10, y: 0.10, width: 0.55, height: 0.10))
+        let line1 = makeLine(id: 1, text: "第二行测试", rect: CGRect(x: 0.10, y: 0.25, width: 0.40, height: 0.10))
+        let lines = [line0, line1]
+
+        check(OCRTextGeometry.lineIndex(containing: CGPoint(x: 0.10, y: 0.15), lines: lines) == 0, "命中行 0")
+        check(OCRTextGeometry.lineIndex(containing: CGPoint(x: 0.30, y: 0.30), lines: lines) == 1, "命中行 1")
+        check(OCRTextGeometry.lineIndex(containing: CGPoint(x: 0.80, y: 0.80), lines: lines) == nil, "行外不命中")
+
+        let position = OCRTextGeometry.nearestPosition(to: CGPoint(x: 0.40, y: 0.15), lines: lines)
+        check(position?.line == 0, "最近行吸附", "\(String(describing: position))")
+        check(OCRTextGeometry.charBoundary(for: 0.10, in: line0) == 0, "行首字符边界为 0")
+        check(OCRTextGeometry.charBoundary(for: 0.90, in: line0) == line0.characterCount, "行尾字符边界为字符数")
+
+        let single = OCRTextGeometry.selection(
+            anchor: OCRTextPosition(line: 0, char: 0),
+            focus: OCRTextPosition(line: 0, char: 5)
+        )
+        check(OCRTextGeometry.selectionText(single, lines: lines) == "Hello", "单行选区文本",
+              OCRTextGeometry.selectionText(single, lines: lines))
+
+        let merged = OCRTextGeometry.selection(
+            anchor: OCRTextPosition(line: 1, char: 2),
+            focus: OCRTextPosition(line: 0, char: 6)
+        )
+        let mergedText = OCRTextGeometry.selectionText(merged, lines: lines)
+        check(mergedText == "world\n第二", "跨行选区自动正序并用换行连接", mergedText)
+
+        let mergedRects = OCRTextGeometry.selectionRects(merged, lines: lines)
+        check(mergedRects.count == 2 && mergedRects.allSatisfy { $0.width > 0 && $0.height > 0 },
+              "跨行高亮每行合并为一个矩形", "\(mergedRects.count) 个")
+
+        let word = OCRTextGeometry.wordRange(in: line0, atChar: 7)
+        check(word == 6..<11, "英文双击整词", "\(String(describing: word))")
+
+        let empty = OCRTextGeometry.selection(
+            anchor: OCRTextPosition(line: 0, char: 3),
+            focus: OCRTextPosition(line: 0, char: 3)
+        )
+        check(empty.isEmpty && OCRTextGeometry.selectionText(empty, lines: lines).isEmpty
+              && OCRTextGeometry.selectionRects(empty, lines: lines).isEmpty,
+              "空选区无文本无高亮")
+
+        return failures
     }
 }
