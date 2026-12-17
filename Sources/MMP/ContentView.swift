@@ -8,6 +8,8 @@ struct ContentView: View {
     @State private var alert: AlertPayload?
     @State private var showSettings = false
     @State private var lastDragTranslation: CGSize = .zero
+    @State private var copyToastText: String?
+    @State private var toastTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geo in
@@ -56,7 +58,7 @@ struct ContentView: View {
                 .offset(model.panOffset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .gesture(panGesture)
+                .gesture(panGesture, including: model.canPan ? .all : .none)
                 .simultaneousGesture(
                     TapGesture(count: 2).onEnded { toggleFullScreen() }
                 )
@@ -93,7 +95,38 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
             minimap(viewSize: viewSize)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            if let toast = copyToastText {
+                copyToast(toast)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, 76)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .allowsHitTesting(false)
+            }
         }
+    }
+
+    /// 点击标题后的轻提示，显示刚刚复制的内容。
+    private func copyToast(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(.green)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 460)
+        .background {
+            Capsule().fill(.black.opacity(0.72))
+        }
+        .overlay {
+            Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
     }
 
     /// 拖拽平移：把 DragGesture 的累计位移换算成增量交给 model。
@@ -202,14 +235,18 @@ struct ContentView: View {
             Spacer().frame(width: 78)          // leave room for the traffic lights
 
             if !model.fileName.isEmpty {
-                chromePill {
-                    Text(model.fileName)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                    Text(model.counterText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.55))
+                Button(action: copyTitle) {
+                    chromePill {
+                        Text(model.fileName)
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                        Text(model.counterText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
                 }
+                .buttonStyle(.plain)
+                .help("点击复制\(model.copyContentMode.title)（\(model.copyContentMode.hint)）")
             }
 
             Spacer(minLength: 0)
@@ -226,6 +263,7 @@ struct ContentView: View {
         .padding(.top, 26)
         .padding(.horizontal, 14)
         .opacity(model.isEmpty ? 0 : 1)
+        .allowsHitTesting(!model.isEmpty)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { toggleFullScreen() }
     }
@@ -235,27 +273,45 @@ struct ContentView: View {
             Text("浏览方式")
                 .font(.system(size: 13, weight: .semibold))
             ForEach(NavigationMode.allCases) { mode in
-                Button {
+                settingsRadioRow(title: mode.title, selected: model.navigationMode == mode) {
                     model.navigationMode = mode
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: model.navigationMode == mode ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(model.navigationMode == mode ? Color.accentColor : Color.secondary)
-                        Text(mode.title)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.primary)
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
             }
             Text(model.navigationMode.hint)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            Text("点击图片标题时复制")
+                .font(.system(size: 13, weight: .semibold))
+            ForEach(CopyContentMode.allCases) { mode in
+                settingsRadioRow(title: mode.title, selected: model.copyContentMode == mode) {
+                    model.copyContentMode = mode
+                }
+            }
+            Text(model.copyContentMode.hint)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
-        .frame(width: 250)
+        .frame(width: 290)
+    }
+
+    private func settingsRadioRow(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var bottomChrome: some View {
@@ -371,6 +427,18 @@ struct ContentView: View {
     }
 
     // MARK: - Behaviour
+
+    private func copyTitle() {
+        guard let copied = model.copyCurrentTitle() else { return }
+        let message = "已复制\(copied.mode.title)：\(copied.text)"
+        withAnimation(.easeOut(duration: 0.15)) { copyToastText = message }
+        toastTask?.cancel()
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) { copyToastText = nil }
+        }
+    }
 
     private func setAsDefault() {
         let outcome = DefaultAppSetter.setAsDefaultViewer()

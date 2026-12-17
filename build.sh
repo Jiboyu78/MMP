@@ -37,6 +37,7 @@ swiftc -O \
   -framework CoreServices \
   -framework UniformTypeIdentifiers \
   -framework ImageIO \
+  -lz \
   -o "$MACOS/$APP_NAME" \
   Sources/MMP/*.swift
 

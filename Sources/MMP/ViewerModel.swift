@@ -25,6 +25,42 @@ enum NavigationMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 点击标题时复制到剪贴板的内容（设置菜单里切换）。
+enum CopyContentMode: String, CaseIterable, Identifiable {
+    case fileName
+    case relativePath
+    case absolutePath
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fileName:     return "文件名"
+        case .relativePath: return "相对路径"
+        case .absolutePath: return "绝对路径"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .fileName:     return "例如 photo.png"
+        case .relativePath: return "相对用户主目录，例如 Pictures/photo.png"
+        case .absolutePath: return "例如 /Users/me/Pictures/photo.png"
+        }
+    }
+
+    func value(for url: URL) -> String {
+        switch self {
+        case .fileName:
+            return url.lastPathComponent
+        case .relativePath:
+            return PathFormatter.relativePath(for: url)
+        case .absolutePath:
+            return url.standardizedFileURL.path
+        }
+    }
+}
+
 /// Holds all viewer state. Everything is main-actor isolated.
 @MainActor
 final class ViewerModel: ObservableObject, @unchecked Sendable {
@@ -44,7 +80,7 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var zoomScale: CGFloat = 1
     @Published private(set) var panOffset: CGSize = .zero
 
-    // GIF playback
+    // 动图播放（GIF / APNG / 动画 WebP / HEICS）
     @Published private(set) var gifFrameCount = 0
     @Published private(set) var gifFrameIndex = 0
     @Published private(set) var gifPlaying = false
@@ -54,6 +90,10 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         didSet { UserDefaults.standard.set(navigationMode.rawValue, forKey: Self.navigationModeKey) }
     }
 
+    @Published var copyContentMode: CopyContentMode {
+        didSet { UserDefaults.standard.set(copyContentMode.rawValue, forKey: Self.copyContentModeKey) }
+    }
+
     // MARK: - Private
 
     private var baseBudget: CGFloat = 1600
@@ -61,17 +101,20 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     private var loadGeneration = 0
     private var viewportSize: CGSize = CGSize(width: 1120, height: 780)
     private var minimapURL: URL?
-    private var gifFrames: [ImageLoading.GIFFrame] = []
+    private var gifFrames: [ImageLoading.AnimatedFrame] = []
     private var gifTask: Task<Void, Never>?
     private var hiResTask: Task<Void, Never>?
 
     static let minZoom: CGFloat = 0.2
     static let maxZoom: CGFloat = 20
     private static let navigationModeKey = "MMP.navigationMode"
+    private static let copyContentModeKey = "MMP.copyContentMode"
 
     init() {
-        let saved = UserDefaults.standard.string(forKey: Self.navigationModeKey)
-        navigationMode = NavigationMode(rawValue: saved ?? "") ?? .wheelZoom
+        let savedNavigation = UserDefaults.standard.string(forKey: Self.navigationModeKey)
+        navigationMode = NavigationMode(rawValue: savedNavigation ?? "") ?? .wheelZoom
+        let savedCopy = UserDefaults.standard.string(forKey: Self.copyContentModeKey)
+        copyContentMode = CopyContentMode(rawValue: savedCopy ?? "") ?? .fileName
     }
 
     // MARK: - Derived
@@ -161,6 +204,19 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         reload()
     }
 
+    // MARK: - Copy title
+
+    /// Copies the current title content according to the selected mode.
+    @discardableResult
+    func copyCurrentTitle() -> (text: String, mode: CopyContentMode)? {
+        guard let url = currentURL else { return nil }
+        let text = copyContentMode.value(for: url)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return (text, copyContentMode)
+    }
+
     // MARK: - Zoom & pan
 
     /// Sets the zoom scale, optionally keeping the image point under `point` fixed.
@@ -215,7 +271,29 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
 
     /// Keeps decode resolution roughly in step with the window size (retina aware).
     func updateViewport(size: CGSize) {
+        // Keep the same image point centered across window resizes.
+        let oldFitted = fittedSize
+        let oldW = oldFitted.width * zoomScale
+        let oldH = oldFitted.height * zoomScale
+        var normalizedCenter: CGPoint?
+        if oldW > 0, oldH > 0 {
+            normalizedCenter = CGPoint(
+                x: 0.5 - panOffset.width / oldW,
+                y: 0.5 - panOffset.height / oldH
+            )
+        }
         viewportSize = size
+        if let center = normalizedCenter {
+            let newFitted = fittedSize
+            let newW = newFitted.width * zoomScale
+            let newH = newFitted.height * zoomScale
+            if newW > 0, newH > 0 {
+                panOffset = CGSize(
+                    width: (0.5 - center.x) * newW,
+                    height: (0.5 - center.y) * newH
+                )
+            }
+        }
         clampPan()
         let budget = min(max(max(size.width, size.height) * 2, 1600), 6000)
         guard abs(budget - baseBudget) > 150 else { return }
@@ -237,19 +315,29 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         panOffset.height = min(max(panOffset.height, -maxY), maxY)
     }
 
-    // MARK: - GIF playback
+    // MARK: - Animated playback
 
     func toggleGIFPlayback() {
         guard isGIF else { return }
-        gifPlaying.toggle()
+        if gifPlaying {
+            pauseGIF()
+        } else {
+            startGIFPlayback()
+        }
     }
 
     /// Steps one frame forward/backward; pauses playback first.
     func stepGIF(by delta: Int) {
         guard isGIF else { return }
-        gifPlaying = false
+        if gifPlaying { pauseGIF() }
         let n = gifFrames.count
         showGIFFrame((gifFrameIndex + delta + n) % n)
+    }
+
+    private func pauseGIF() {
+        gifPlaying = false
+        gifTask?.cancel()
+        gifTask = nil
     }
 
     private func showGIFFrame(_ i: Int) {
@@ -262,13 +350,13 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         gifTask?.cancel()
         gifPlaying = true
         gifTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
-                guard self.gifFrames.count > 1 else { break }
+            while true {
+                guard let self, !Task.isCancelled, self.gifPlaying, self.gifFrames.count > 1 else { break }
                 let i = min(self.gifFrameIndex, self.gifFrames.count - 1)
                 let duration = self.gifFrames[i].duration
-                try? await Task.sleep(nanoseconds: UInt64(max(duration, 0.02) * 1_000_000_000))
-                guard !Task.isCancelled else { break }
-                guard self.gifPlaying else { continue }
+                let nanos = UInt64(max(duration, 0.02) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled, self.gifPlaying else { break }
                 self.showGIFFrame((self.gifFrameIndex + 1) % self.gifFrames.count)
             }
         }
@@ -325,12 +413,16 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
     /// Resets zoom/pan/GIF state before loading another image.
     private func resetViewState() {
         hiResTask?.cancel()
+        hiResTask = nil
         stopGIF()
         zoomScale = 1
         panOffset = .zero
         pixelBudget = baseBudget
         minimapURL = nil
         minimapImage = nil
+        nsImage = nil
+        pixelSize = nil
+        errorText = nil
     }
 
     private func reload() {
@@ -369,7 +461,7 @@ final class ViewerModel: ObservableObject, @unchecked Sendable {
         pixelSize = result.pixelSize
         errorText = result.errorText
         isLoading = false
-        if let frames = result.gifFrames, frames.count > 1 {
+        if let frames = result.animationFrames, frames.count > 1 {
             gifFrames = frames
             gifFrameCount = frames.count
             gifFrameIndex = 0

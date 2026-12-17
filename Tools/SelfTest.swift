@@ -2,9 +2,11 @@ import Foundation
 import AppKit
 import UniformTypeIdentifiers
 
-// Headless check of the two pieces that carry most of the risk:
+// Headless check of the pieces that carry most of the risk:
 //   1. FolderScanner - which files in a folder count as images, and in what order
-//   2. ImageLoading  - do the common formats actually decode, at the right size
+//   2. ImageLoading  - do the common + extra formats actually decode, at the right size
+//   3. Animated images - multi-frame GIF/APNG/WebP are detected
+//   4. PathFormatter - relative path output for the title-copy feature
 // Usage: SelfTest <folder>
 
 @main
@@ -39,12 +41,14 @@ enum SelfTest {
             }
             let original = result.pixelSize ?? .zero
             let maxSide = max(original.width, original.height)
-            // 矢量图（SVG）按解码预算栅格化，允许超过其固有尺寸，只要不超过预算即可
-            let isVector = url.pathExtension.lowercased() == "svg"
+            // 矢量图（SVG/SVGZ）按解码预算栅格化，允许超过其固有尺寸，只要不超过预算即可
+            let ext = url.pathExtension.lowercased()
+            let isVector = ["svg", "svgz"].contains(ext) || url.lastPathComponent.lowercased().hasSuffix(".svg.gz")
             let expected = isVector ? CGFloat(budget) : min(maxSide, CGFloat(budget))
             let actual = max(decoded.width, decoded.height)
             let ok = actual <= expected + 1
-            print("  \(ok ? "✅" : "❌") \(name) 原始 \(Int(original.width))×\(Int(original.height))  →  解码 \(Int(decoded.width))×\(Int(decoded.height))\(isVector ? "（矢量栅格化）" : "")")
+            let animNote = result.animationFrames.map { "  [动图 \($0.count) 帧]" } ?? ""
+            print("  \(ok ? "✅" : "❌") \(name) 原始 \(Int(original.width))×\(Int(original.height))  →  解码 \(Int(decoded.width))×\(Int(decoded.height))\(isVector ? "（矢量栅格化）" : "")\(animNote)")
             if !ok {
                 print("     期望最长边 ≤ \(Int(expected))，实际 \(Int(actual))")
                 failures += 1
@@ -53,6 +57,23 @@ enum SelfTest {
 
         print("\n=== 排序（访达风格自然序）===")
         print("  " + found.map { $0.lastPathComponent }.joined(separator: "  →  "))
+
+        print("\n=== 路径格式化 ===")
+        let home = URL(fileURLWithPath: "/Users/demo")
+        let cases: [(String, String)] = [
+            ("/Users/demo/Pictures/photo.png", "Pictures/photo.png"),
+            ("/Users/demo/photo.png", "photo.png"),
+            ("/Volumes/Data/photo.png", "../../Volumes/Data/photo.png")
+        ]
+        for (input, expected) in cases {
+            let actual = PathFormatter.relativePath(for: URL(fileURLWithPath: input), relativeTo: home)
+            let ok = actual == expected
+            print("  \(ok ? "✅" : "❌") \(input) → \(actual)")
+            if !ok {
+                print("     期望 \(expected)")
+                failures += 1
+            }
+        }
 
         print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
         exit(failures == 0 ? 0 : 1)

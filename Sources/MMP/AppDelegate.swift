@@ -72,9 +72,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image]
         panel.message = "选择一张图片，MMP 会自动载入同文件夹下的所有图片"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard FolderScanner.isImage(url) else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "不是支持的图片"
+            alert.informativeText = "请选择图片文件（如 PNG、JPEG、HEIC、WebP、SVG、GIF 等）。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
         open(url: url)
     }
 
@@ -146,7 +154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command) {
+        // 只处理主窗口的按键；打开面板、弹窗等自己处理输入。
+        guard event.window === window else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if mods.contains(.command), !mods.contains(.option), !mods.contains(.control) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "o":        openDocument(nil); return true
             case "=", "+":   model.zoomIn(); return true
@@ -155,18 +167,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
             default:         break
             }
         }
+        // 方向键、空格、Esc 不响应带修饰键的组合（交给系统/菜单）。
+        guard mods.isEmpty else { return false }
+
         switch event.keyCode {
         case 123: model.goToPrevious(); return true   // ←
         case 124: model.goToNext(); return true       // →
         case 126: model.zoomIn(); return true         // ↑
         case 125: model.zoomOut(); return true        // ↓
-        case 49:                                      // 空格：GIF 播放/暂停
+        case 49:                                      // 空格：动图播放/暂停
             guard model.isGIF else { return false }
             model.toggleGIFPlayback()
             return true
-        case 53:                                      // esc：先退出缩放，再关窗口
+        case 53:                                      // esc：先退出缩放，再退出全屏，再关窗口
             if model.isZoomed {
                 model.resetZoom()
+            } else if window?.styleMask.contains(.fullScreen) == true {
+                toggleFullScreen()
             } else {
                 window?.performClose(nil)
             }
@@ -293,6 +310,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         modeB.target = self
         settingsMenu.addItem(modeA)
         settingsMenu.addItem(modeB)
+        settingsMenu.addItem(.separator())
+        let copyHeader = NSMenuItem(title: "点击图片标题时复制", action: nil, keyEquivalent: "")
+        copyHeader.isEnabled = false
+        settingsMenu.addItem(copyHeader)
+        let copyFile = NSMenuItem(title: CopyContentMode.fileName.title, action: #selector(selectCopyFileName(_:)), keyEquivalent: "")
+        copyFile.target = self
+        let copyRelative = NSMenuItem(title: CopyContentMode.relativePath.title, action: #selector(selectCopyRelativePath(_:)), keyEquivalent: "")
+        copyRelative.target = self
+        let copyAbsolute = NSMenuItem(title: CopyContentMode.absolutePath.title, action: #selector(selectCopyAbsolutePath(_:)), keyEquivalent: "")
+        copyAbsolute.target = self
+        settingsMenu.addItem(copyFile)
+        settingsMenu.addItem(copyRelative)
+        settingsMenu.addItem(copyAbsolute)
         settingsMenu.delegate = self
         settingsMenuItem.submenu = settingsMenu
         mainMenu.addItem(settingsMenuItem)
@@ -319,6 +349,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
     @objc private func selectWheelZoom(_ sender: Any?) { model.navigationMode = .wheelZoom }
 
     @objc private func selectWheelNavigate(_ sender: Any?) { model.navigationMode = .wheelNavigate }
+
+    @objc private func selectCopyFileName(_ sender: Any?) { model.copyContentMode = .fileName }
+
+    @objc private func selectCopyRelativePath(_ sender: Any?) { model.copyContentMode = .relativePath }
+
+    @objc private func selectCopyAbsolutePath(_ sender: Any?) { model.copyContentMode = .absolutePath }
 }
 
 // MARK: - 窗口：标题栏区域双击 → 全屏
@@ -353,6 +389,12 @@ extension AppDelegate: NSMenuDelegate {
                     item.state = model.navigationMode == .wheelZoom ? .on : .off
                 case #selector(selectWheelNavigate(_:)):
                     item.state = model.navigationMode == .wheelNavigate ? .on : .off
+                case #selector(selectCopyFileName(_:)):
+                    item.state = model.copyContentMode == .fileName ? .on : .off
+                case #selector(selectCopyRelativePath(_:)):
+                    item.state = model.copyContentMode == .relativePath ? .on : .off
+                case #selector(selectCopyAbsolutePath(_:)):
+                    item.state = model.copyContentMode == .absolutePath ? .on : .off
                 default:
                     break
                 }
